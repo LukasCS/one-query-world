@@ -1,0 +1,17 @@
+# The database of the game. The three files in sql/ are run once, when the database is created.
+# The password is for a database that only listens on this computer (127.0.0.1); change it for anything else.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: cave
+      POSTGRES_DB: world
+    ports:
+      - "127.0.0.1:5544:5432"
+    volumes:
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d world"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
