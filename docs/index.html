@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>One-Query World: a roguelike in SQL, running in your browser</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --bg:#101214; --fg:#e6e6e6; --dim:#8b949e; --acc:#7ee787; --bad:#ff7b72; --box:#1a1d21; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 18px; }
+  h1 { margin: 0 0 4px; font-size: 1.6rem; }
+  h2 { font-size: 1.1rem; margin: 22px 0 8px; }
+  p { margin: 6px 0; }
+  a { color: #79c0ff; }
+  .lead { color: var(--dim); }
+  .grid { display:grid; grid-template-columns: minmax(0,1fr) 340px; gap: 16px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  pre#screen { background:#000; color:#d0d0d0; font: 16px/1.15 ui-monospace, Consolas, monospace; padding: 12px; margin:0;
+               min-height: 25em; white-space: pre; overflow:auto; border-radius: 6px; outline: none; }
+  pre#screen:focus { box-shadow: 0 0 0 2px #388bfd; }
+  .box { background: var(--box); border-radius: 6px; padding: 10px 12px; }
+  button { background:#238636; color:#fff; border:0; border-radius:6px; padding:6px 12px; font:inherit; cursor:pointer; margin: 2px 4px 2px 0; }
+  button.alt { background:#30363d; }
+  button:disabled { opacity:.5; cursor: default; }
+  input { background:#0d1117; color:var(--fg); border:1px solid #30363d; border-radius:6px; padding:5px 8px; font:inherit; width: 6em; }
+  code, .mono { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+  .ok { color: var(--acc); } .no { color: var(--bad); }
+  #cheats div { border-top: 1px solid #30363d; padding: 4px 0; }
+  #log { max-height: 160px; overflow:auto; font-size: 12px; }
+  #status { color: var(--dim); }
+  table { border-collapse: collapse; width:100%; font-size: 13px; }
+  td, th { text-align:left; padding: 2px 6px; border-bottom: 1px solid #30363d; }
+</style>
+</head>
+<body>
+<main>
+  <h1>One-Query World</h1>
+  <p class="lead">A roguelike whose whole logic is SQL. This page starts PostgreSQL 17 inside your browser tab
+    (<a href="https://pglite.dev">PGlite</a>, PostgreSQL compiled to WebAssembly), runs the project's own three SQL files
+    from <code>sql/</code> unchanged, and then every key you press sends one query: <code>SELECT oqw.play(game, 'n')</code>.
+    No server is involved. <a href="https://github.com/LukasCS/one-query-world">Source code</a>.</p>
+  <p id="status">Starting PostgreSQL in the tab...</p>
+
+  <div class="grid">
+    <section>
+      <pre id="screen" tabindex="0" aria-label="The game screen, drawn by one SQL query">loading</pre>
+      <p class="mono">W A S D or arrow keys walk, space waits. Walk into a monster to hit it.
+        <span id="last" class="mono"></span></p>
+      <p>
+        Cave <input id="seed" type="number" value="7" min="1" aria-label="Cave number (seed)">
+        <button id="new" disabled>New game</button>
+        <button id="bot" class="alt" disabled>Let the bot play</button>
+      </p>
+    </section>
+    <aside>
+      <div class="box">
+        <h2 style="margin-top:0">Who you are</h2>
+        <p>You play as the database role <code>ana</code> (a member of <code>player</code>), set with
+          <code>SET SESSION AUTHORIZATION ana</code>. Row level security and the column rights of
+          <code>sql/03_security.sql</code> apply to you.</p>
+        <h2>Try to cheat</h2>
+        <p>Each button sends the query as <code>ana</code>. The database answers.</p>
+        <div id="cheats"></div>
+        <h2>Watching (LISTEN/NOTIFY)</h2>
+        <p>This page also does <code>LISTEN "oqw_&lt;watch key&gt;"</code>. Notifications received: <b id="notes">0</b></p>
+        <h2>Hall of fame <span class="mono">(SELECT * FROM oqw.hall)</span></h2>
+        <table id="hall"><tr><td>none yet</td></tr></table>
+      </div>
+    </aside>
+  </div>
+
+  <h2>Queries sent</h2>
+  <div id="log" class="box mono"></div>
+
+  <h2>Pictures of this page</h2>
+  <p class="lead">Taken by <code>tools/check_pages.py</code> in Chrome: the bot winning cave 1, and the database refusing eight ways to cheat.</p>
+  <p><img src="won.png" alt="The bot has climbed out of cave 1: Depth 3/3, Kills 17, Turn 238, WON." style="max-width:100%">
+     <img src="cheats.png" alt="Eight cheats sent as the player ana, each refused with permission denied." style="max-width:340px"></p>
+</main>
+
+<script type="module">
+import { PGlite } from "https://cdn.jsdelivr.net/npm/@electric-sql/pglite@0.4.6/dist/index.js";
+
+const $ = (id) => document.getElementById(id);
+const status = (t) => { $("status").textContent = t; };
+const log = (t) => { const d = document.createElement("div"); d.textContent = t; $("log").prepend(d); };
+
+let db, game = null, screen = "", busy = false, notes = 0, unlisten = null;
+
+async function q(sql, params) {
+  log(sql + (params ? "   -- " + JSON.stringify(params) : ""));
+  return db.query(sql, params);
+}
+
+async function start() {
+  const t0 = performance.now();
+  db = await PGlite.create();
+  for (const f of ["01_tables.sql", "02_world.sql", "03_security.sql"]) {
+    status("Running sql/" + f + " ...");
+    const r = await fetch("sql/" + f);
+    if (!r.ok) throw new Error("could not load sql/" + f);
+    await db.exec(await r.text());
+  }
+  await db.exec("CREATE ROLE ana IN ROLE player; CREATE ROLE beto IN ROLE player;");
+  await db.exec("SET SESSION AUTHORIZATION ana");
+  const v = (await db.query("SELECT version() AS v, session_user AS s")).rows[0];
+  status(`Ready in ${((performance.now() - t0) / 1000).toFixed(1)} s: ${v.v.split(" on ")[0]}, logged in as ${v.s}.`);
+  window.oqwReady = true;
+  buildCheats();
+  $("new").disabled = $("bot").disabled = false;
+  await newGame();
+}
+
+async function newGame() {
+  if (busy) return;
+  busy = true;
+  try {
+    const seed = parseInt($("seed").value, 10) || 7;
+    game = (await q("SELECT oqw.start($1) AS g", [seed])).rows[0].g;
+    const key = (await q("SELECT watch_key FROM oqw.game WHERE id = $1", [game])).rows[0].watch_key;
+    if (unlisten) await unlisten();
+    unlisten = await db.listen("oqw_" + key, () => { notes++; $("notes").textContent = notes; });
+    show((await q("SELECT oqw.look($1) AS s", [game])).rows[0].s);
+    await hall();
+  } finally { busy = false; }
+  $("screen").focus();
+}
+
+function show(s) { screen = s; $("screen").textContent = s; }
+
+async function play(dir) {
+  if (game === null || busy) return;
+  busy = true;
+  try {
+    const t = performance.now();
+    show((await q("SELECT oqw.play($1, $2) AS s", [game, dir])).rows[0].s);
+    $("last").textContent = `  last turn: ${(performance.now() - t).toFixed(0)} ms`;
+    if (screen.includes("[DEAD]") || screen.includes("[WON]")) await hall();
+  } catch (e) { log("ERROR: " + e.message); }
+  finally { busy = false; }
+}
+
+async function hall() {
+  const r = await q("SELECT * FROM oqw.hall LIMIT 10");
+  $("hall").innerHTML = "<tr><th>player</th><th>status</th><th>depth</th><th>kills</th><th>turn</th></tr>" +
+    r.rows.map(x => `<tr><td>${x.player}</td><td>${x.status}</td><td>${x.depth}</td><td>${x.kills}</td><td>${x.turn}</td></tr>`).join("");
+}
+
+const KEYS = { w:"n", s:"s", a:"w", d:"e", " ":".", ArrowUp:"n", ArrowDown:"s", ArrowLeft:"w", ArrowRight:"e" };
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT") return;
+  const k = KEYS[e.key] ?? KEYS[e.key.toLowerCase()];
+  if (k) { e.preventDefault(); play(k); }
+});
+
+// The cheats of tests/test_world.py, sent as the player.
+const CHEATS = [
+  ["See through walls", "SELECT * FROM oqw.tile"],
+  ["See every monster", "SELECT * FROM oqw.monster"],
+  ["Know the dice in advance", "SELECT seed FROM oqw.game"],
+  ["Know where the stairs are", "SELECT sx, sy FROM oqw.game"],
+  ["Heal", "UPDATE oqw.game SET hp = 999"],
+  ["Win", "UPDATE oqw.game SET status = 'won'"],
+  ["Go around the owner check", "SELECT oqw.move(1, 'e')"],
+];
+function buildCheats() {
+  for (const [name, sql] of CHEATS) {
+    const d = document.createElement("div");
+    const b = document.createElement("button"); b.className = "alt"; b.textContent = name;
+    const out = document.createElement("div"); out.className = "mono";
+    out.textContent = sql;
+    b.onclick = async () => {
+      try { await q(sql); out.innerHTML = ""; out.append(sql + "  "); const s = document.createElement("span"); s.className = "no"; s.textContent = "it worked?!"; out.append(s); }
+      catch (e) { out.innerHTML = ""; out.append(sql); const s = document.createElement("div"); s.className = "ok"; s.textContent = "ERROR: " + e.message; out.append(s); }
+    };
+    d.append(b, out); $("cheats").append(d);
+  }
+  // Beto's game: row level security hides it from ana.
+  const d = document.createElement("div");
+  const b = document.createElement("button"); b.className = "alt"; b.textContent = "Look at beto's game";
+  const out = document.createElement("div"); out.className = "mono";
+  b.onclick = async () => {
+    await db.exec("SET SESSION AUTHORIZATION beto");
+    let his;
+    try { his = (await q("SELECT oqw.start(12) AS g")).rows[0].g; } finally { await db.exec("SET SESSION AUTHORIZATION ana"); }
+    const seen = (await q("SELECT count(*)::int AS n FROM oqw.game WHERE id = $1", [his])).rows[0].n;
+    let err = "";
+    try { await q("SELECT oqw.look($1)", [his]); } catch (e) { err = e.message; }
+    out.innerHTML = "";
+    const s = document.createElement("div"); s.className = "ok";
+    s.textContent = `beto started game ${his}. As ana: SELECT count(*) FROM oqw.game WHERE id = ${his} gives ${seen}; oqw.look(${his}): ERROR: ${err}`;
+    out.append(s);
+    await hall();
+  };
+  d.append(b, out); $("cheats").append(d);
+}
+
+// The bot of client/bot.py, line for line: it sees only the screen text.
+const STEPS = { n:[0,-1], s:[0,1], w:[-1,0], e:[1,0] };
+function choose(scr) {
+  const rows = scr.split("\n").slice(0, 20);
+  let at = null;
+  rows.forEach((row, y) => { const x = row.indexOf("@"); if (x >= 0 && !at) at = [x, y]; });
+  const cell = (x, y) => (y >= 0 && y < rows.length && x >= 0 && x < rows[y].length) ? rows[y][x] : "#";
+  for (const [m, [dx, dy]] of Object.entries(STEPS)) if ("rgT".includes(cell(at[0] + dx, at[1] + dy))) return m;
+  const first = new Map([[at.join(","), "."]]);
+  const queue = [at];
+  let frontier = null;
+  while (queue.length) {
+    const [x, y] = queue.shift();
+    const key = x + "," + y;
+    if (cell(x, y) === ">") return first.get(key);
+    if (frontier === null && key !== at.join(",") && Object.values(STEPS).some(([dx, dy]) => cell(x + dx, y + dy) === " ")) frontier = first.get(key);
+    for (const [m, [dx, dy]] of Object.entries(STEPS)) {
+      const nk = (x + dx) + "," + (y + dy);
+      if (!first.has(nk) && ".,>".includes(cell(x + dx, y + dy))) {
+        first.set(nk, key !== at.join(",") ? first.get(key) : m);
+        queue.push([x + dx, y + dy]);
+      }
+    }
+  }
+  return frontier || ".";
+}
+
+async function botGame(seed, delay) {
+  const g = (await db.query("SELECT oqw.start($1) AS g", [seed])).rows[0].g;
+  let s = (await db.query("SELECT oqw.look($1) AS s", [g])).rows[0].s;
+  for (let i = 0; i < 3000; i++) {
+    if (s.includes("[DEAD]") || s.includes("[WON]")) break;
+    s = (await db.query("SELECT oqw.play($1, $2) AS s", [g, choose(s)])).rows[0].s;
+    if (delay) { show(s); await new Promise(r => setTimeout(r, delay)); }
+  }
+  return s;
+}
+window.oqwBotGame = (seed) => botGame(seed, 0);   // used by tools/check_pages.py
+
+$("new").onclick = newGame;
+$("bot").onclick = async () => {
+  if (busy) return;
+  busy = true; $("bot").disabled = $("new").disabled = true;
+  try {
+    const seed = parseInt($("seed").value, 10) || 7;
+    log(`-- the bot plays cave ${seed}: one SELECT oqw.play(...) per step`);
+    await botGame(seed, 40);
+    await hall();
+  } finally { busy = false; $("bot").disabled = $("new").disabled = false; }
+};
+
+start().catch(e => { status("Could not start: " + e.message); console.error(e); });
+</script>
+</body>
+</html>

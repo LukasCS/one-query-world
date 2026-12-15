@@ -1,5 +1,12 @@
 # One-Query World
 
+**See it: https://lukascs.github.io/one-query-world/** (plays in your browser: the three SQL files of `sql/` run
+unchanged in PostgreSQL 17.5 compiled to WebAssembly, [PGlite](https://pglite.dev) 0.4.6. No server.)
+
+| The bot won cave 1, in the browser | Eight ways to cheat, refused by the database |
+|---|---|
+| ![won](docs/won.png) | ![cheats](docs/cheats.png) |
+
 A roguelike whose rules are written in SQL. The client reads a key, sends one query and prints the answer:
 
 ```sql
@@ -136,6 +143,11 @@ and `beto`) and one admin connection that is used only to check the rules:
 
 The bot in `client/bot.py` sees only the screen text, like a person, and plays whole games with it. In the tests
 it plays six caves from the first step to the end; with the current rules it gets out of five of them.
+
+The browser page (`docs/index.html`) is checked by `tools/check_pages.py` in Chromium, also in GitHub Actions: keys
+change the screen, `LISTEN` gets every turn, eight cheats are refused, and the same bot (ported line for line to
+JavaScript) plays caves 1 to 6 in the tab. In Actions the Python bot plays the same six caves against the real
+PostgreSQL 17 in Docker, and the last screens must be the same.
 
 ## Files
 
